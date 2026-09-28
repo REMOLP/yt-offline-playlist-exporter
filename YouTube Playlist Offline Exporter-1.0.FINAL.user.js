@@ -2,11 +2,11 @@
 // @name         YouTube Playlist Offline Exporter
 // @namespace    https://github.com/REMOLP/yt-offline-playlist-exporter
 // @supportURL   https://github.com/REMOLP/yt-offline-playlist-exporter/issues
-// @version      1.0.FINAL
+// @version      1.1.0
 // @description  YouTube any playlist exporter with smart random and original UI. Keep the bloat away 😎
 // @author       REMOLP
 // @license      MIT
-// @match        https://www.youtube.com/playlist?*
+// @match        https://www.youtube.com/*
 // @grant        none
 // ==/UserScript==
 
@@ -36,50 +36,200 @@
     btn.onmouseenter = () => btn.style.background = "#444";
     btn.onmouseleave = () => btn.style.background = "#222";
 
-    document.body.appendChild(btn);
+    const controls = document.createElement("div");
+    Object.assign(controls.style, {
+        position: "fixed", bottom: "20px", right: "20px", zIndex: "99999"
+    });
+    Object.assign(btn.style, { position: "static" });
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.title = "Ukryj eksporter do odświeżenia strony";
+    closeBtn.setAttribute("aria-label", closeBtn.title);
+    Object.assign(closeBtn.style, {
+        marginLeft: "6px", padding: "8px 12px", borderRadius: "50%",
+        border: "1px solid #666", background: "#222", color: "#fff",
+        fontSize: "20px", cursor: "pointer"
+    });
+    closeBtn.onclick = () => {
+        controls.remove();
+        document.removeEventListener("yt-navigate-finish", syncButton);
+    };
+    controls.append(btn, closeBtn);
+    document.body.appendChild(controls);
+
+    // YouTube navigates without reloading the document.
+    function syncButton() {
+        controls.hidden = location.pathname !== "/playlist";
+    }
+    document.addEventListener("yt-navigate-finish", syncButton);
+    syncButton();
+
+    function durationFrom(text) {
+        const value = String(text || "").replace(/[\u200e\u200f\u202a-\u202e]/g, "");
+        const match = value.match(/(?:^|[^\d:])(\d{1,3}:\d{2}(?::\d{2})?)(?![\d:])/);
+        if (match) {
+            const parts = match[1].split(":").map(Number);
+            if (parts.slice(1).every(n => n < 60)) return match[1];
+        }
+        // Only call this with duration badges/labels, never a video title.
+        const units = [
+            [/(\d+)\s*(?:hours?|godzin\w*|godz\.?)(?=\s|[,.;]|$)/iu, 3600],
+            [/(\d+)\s*(?:minutes?|minut\w*|min\.?)(?=\s|[,.;]|$)/iu, 60],
+            [/(\d+)\s*(?:seconds?|sekund\w*|sek\.?)(?=\s|[,.;]|$)/iu, 1]
+        ];
+        let seconds = 0, found = false;
+        for (const [pattern, multiplier] of units) {
+            const unit = value.match(pattern);
+            if (unit) { seconds += Number(unit[1]) * multiplier; found = true; }
+        }
+        return found ? formatDuration(seconds) : null;
+    }
+
+    function formatDuration(seconds) {
+        if (!Number.isFinite(seconds) || seconds < 0) return null;
+        seconds = Math.floor(seconds);
+        const h = Math.floor(seconds / 3600);
+        const m = Math.floor(seconds % 3600 / 60);
+        const sec = String(seconds % 60).padStart(2, "0");
+        return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+    }
 
     function parseDuration(text) {
-        if (!text) return 0;
-        const p = text.split(":").map(Number);
-        if (p.length === 3) return p[0]*3600 + p[1]*60 + p[2];
-        if (p.length === 2) return p[0]*60 + p[1];
-        return 0;
+        const time = durationFrom(text);
+        return time ? time.split(":").reduce((sum, n) => sum * 60 + Number(n), 0) : null;
+    }
+
+    function channelURL(href) {
+        if (!href) return null;
+        try {
+            const url = new URL(href, location.href);
+            if (url.origin !== "https://www.youtube.com" ||
+                !/^\/(?:@[^/]+|(?:channel|user|c)\/[^/]+)\/?$/.test(url.pathname)) return null;
+            return url.origin + url.pathname;
+        } catch { return null; }
+    }
+
+    function readMetadata(row, videoId) {
+        let duration = null, author = null, authorUrl = null;
+        const nodes = row?.querySelectorAll(
+            'ytd-thumbnail-overlay-time-status-renderer, yt-thumbnail-overlay-badge-view-model, ' +
+            'yt-thumbnail-badge-view-model, yt-badge-view-model, .yt-badge-shape__text, ' +
+            '[class*="badge-shape"]') || [];
+        for (const node of nodes) {
+            const labels = [node.textContent, node.getAttribute("aria-label"),
+                ...Array.from(node.querySelectorAll("[aria-label]"), el => el.getAttribute("aria-label"))];
+            duration = labels.map(durationFrom).find(Boolean) || null;
+            if (duration) break;
+        }
+        for (const anchor of row?.querySelectorAll('a[href]') || []) {
+            const url = channelURL(anchor.getAttribute("href"));
+            const name = (anchor.textContent || anchor.getAttribute("title") || "").trim();
+            if (url && name) { author = name; authorUrl = url; break; }
+        }
+        if (!author) {
+            author = row?.querySelector('ytd-channel-name #text, #channel-name #text, #byline')
+                ?.textContent?.trim() || null;
+        }
+        // Older renderers may expose metadata even when their visible badge is absent.
+        const raw = row?.data || row?.__data?.data;
+        const data = raw?.playlistVideoRenderer || raw;
+        if (data?.videoId === videoId) {
+            const text = value => value?.simpleText || value?.runs?.map(run => run.text).join("") || "";
+            if (!duration) duration = durationFrom(text(data.lengthText));
+            if (!duration && /^\d+$/.test(String(data.lengthSeconds ?? ""))) {
+                duration = formatDuration(Number(data.lengthSeconds));
+            }
+            if (!author) {
+                const byline = data.shortBylineText || data.longBylineText || data.ownerText;
+                author = text(byline).trim() || null;
+                const endpoint = byline?.runs?.[0]?.navigationEndpoint;
+                const browse = endpoint?.browseEndpoint;
+                authorUrl = channelURL(browse?.canonicalBaseUrl ||
+                    endpoint?.commandMetadata?.webCommandMetadata?.url ||
+                    (browse?.browseId?.startsWith("UC") ? `/channel/${browse.browseId}` : null));
+            }
+        }
+        return { duration, durationSeconds: parseDuration(duration), author, authorUrl };
+    }
+
+    function escapeHTML(text) {
+        return String(text).replace(/[&<>"']/g, char => ({
+            "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+        })[char]);
+    }
+
+    function videoLink(anchor) {
+        try {
+            const url = new URL(anchor.getAttribute("href"), location.href);
+            if (url.origin !== location.origin) return null;
+            const id = url.pathname === "/watch" ? url.searchParams.get("v")
+                : url.pathname.match(/^\/shorts\/([\w-]{11})(?:\/|$)/)?.[1];
+            return /^[\w-]{11}$/.test(id || "") ? { id, url } : null;
+        } catch { return null; }
+    }
+
+    function collectPlaylist() {
+        const playlistId = new URL(location.href).searchParams.get("list");
+        const page = document.querySelector('ytd-browse[page-subtype="playlist"]:not([hidden])')
+            || document.querySelector('ytd-browse:not([hidden])') || document;
+        const list = page.querySelector("ytd-playlist-video-list-renderer");
+        const scope = list || page;
+        const rowSelector = "ytd-playlist-video-renderer, yt-lockup-view-model, " +
+            "yt-lockup-view-model-v2, ytd-rich-item-renderer";
+        const rows = new Map();
+        const results = [];
+        let skipped = 0;
+        for (const anchor of scope.querySelectorAll('a[href*="/watch?"], a[href*="/shorts/"]')) {
+            if (anchor.closest('[hidden], [aria-hidden="true"], ytd-reel-shelf-renderer')) continue;
+            const link = videoLink(anchor);
+            if (!link) continue;
+            const row = anchor.closest(rowSelector);
+            const classic = row?.matches("ytd-playlist-video-renderer");
+            // Outside the dedicated list, require playlist membership and position.
+            // This excludes recommendations, the playlist header and Play All.
+            if (!list && !classic && !(playlistId &&
+                link.url.searchParams.get("list") === playlistId &&
+                /^\d+$/.test(link.url.searchParams.get("index") || ""))) continue;
+            const index = link.url.searchParams.get("index");
+            const key = row || `${index || ""}:${link.id}`;
+            if (!rows.has(key)) rows.set(key, { row, links: [] });
+            rows.get(key).links.push({ anchor, ...link });
+        }
+        for (const { row, links } of rows.values()) {
+            const chosen = links.find(({ anchor }) => anchor.matches(
+                '#video-title, h3 a, a.yt-lockup-metadata-view-model__title, ' +
+                'a.yt-lockup-metadata-view-model-wiz__title'))
+                || links.find(({ anchor }) => anchor.textContent.trim()) || links[0];
+            const titleNode = row?.querySelector('#video-title, h3, [role="heading"]');
+            const title = (titleNode?.textContent || chosen.anchor.getAttribute("title") ||
+                chosen.anchor.textContent || chosen.anchor.getAttribute("aria-label") || "").trim();
+            if (!title) { skipped++; continue; }
+            const metadata = readMetadata(row, chosen.id);
+            if (MAX_DURATION_SECONDS > 0 && metadata.durationSeconds !== null &&
+                metadata.durationSeconds > MAX_DURATION_SECONDS) continue;
+            results.push({ title, cleanUrl: `https://www.youtube.com/watch?v=${chosen.id}`,
+                thumbnail: `https://i.ytimg.com/vi/${chosen.id}/hqdefault.jpg`, ...metadata });
+        }
+        console.info("[YT Offline Exporter]", {
+            version: "1.2.0", dedicatedList: Boolean(list),
+            classicRows: scope.querySelectorAll("ytd-playlist-video-renderer").length,
+            modernRows: scope.querySelectorAll("yt-lockup-view-model, yt-lockup-view-model-v2").length,
+            candidates: rows.size, exported: results.length, skipped,
+            missingDuration: results.filter(v => v.durationSeconds === null).length,
+            missingAuthor: results.filter(v => !v.author).length
+        });
+        return results;
     }
 
     async function exportPlaylist() {
-        const items = document.querySelectorAll("ytd-playlist-video-renderer");
-
-        if (!items.length) {
-            alert("Scroll first!");
+        const results = collectPlaylist();
+        if (!results.length) {
+            alert("Nie znaleziono filmów do eksportu. Otwórz playlistę i poczekaj na jej załadowanie. " +
+                "Jeśli filmy są widoczne, sprawdź wpis [YT Offline Exporter] w konsoli (F12). " +
+                "Brak wyników nie oznacza, że trzeba przewinąć stronę.");
             return;
         }
-
-        const results = [];
-
-        items.forEach(el => {
-            const titleEl = el.querySelector("#video-title");
-            const durationEl = el.querySelector("ytd-thumbnail-overlay-time-status-renderer span");
-
-            if (!titleEl) return;
-
-            const rawHref = titleEl.getAttribute("href");
-            const match = rawHref.match(/v=([^&]+)/);
-            if (!match) return;
-
-            const durationText = durationEl ? durationEl.innerText.trim() : null;
-            const durationSec = parseDuration(durationText);
-
-            if (MAX_DURATION_SECONDS > 0 && durationSec > MAX_DURATION_SECONDS) return;
-
-            const videoId = match[1];
-
-            results.push({
-                title: titleEl.innerText.trim(),
-                cleanUrl: `https://www.youtube.com/watch?v=${videoId}`,
-                thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-                duration: durationText
-            });
-        });
 
         const htmlContent = `
 <!DOCTYPE html>
@@ -118,6 +268,8 @@ textarea {
     background: #1c1c1c;
     align-items: center;
 }
+.metadata { color: #aaa; font-size: 14px; margin-top: 8px; }
+.metadata a { font-size: inherit; }
 img {
     width: 120px;
     border-radius: 8px;
@@ -210,7 +362,7 @@ Index range: <input id="range" type="text" placeholder="e.g. 1-50" style="width:
 <hr>
 
 <script>
-const ALL = ${JSON.stringify(results)};
+const ALL = ${JSON.stringify(results).replace(/</g, "\\u003c")};
 let USED = new Set();
 
 function toSec(t){
@@ -221,7 +373,7 @@ function toSec(t){
 
 function weightedPick(arr){
  let weights = arr.map(v=>{
-   let d = toSec(v.duration)||1;
+   let d = v.durationSeconds ?? 1;
    return 1/(d+1);
  });
 
@@ -302,7 +454,8 @@ function applyAdvancedFilters(list){
 
     // Duration filters
     filtered = filtered.filter(v=>{
-        let d = toSec(v.duration);
+        let d = v.durationSeconds;
+        if(d === null) return minDur <= 0 && maxDur <= 0;
         if(minDur > 0 && d < minDur) return false;
         if(maxDur > 0 && d > maxDur) return false;
         return true;
@@ -321,7 +474,9 @@ function exportM3U(){
     let list = applyAdvancedFilters(ALL);
 
     let content = "#EXTM3U\\n" +
-        list.map(v=>"#EXTINF:-1," + v.title + "\\n" + v.cleanUrl).join("\\n");
+        list.map(v=>"#EXTINF:" + (v.durationSeconds ?? -1) + "," +
+            (v.author ? v.author + " - " : "") .replace(/[\\r\\n]+/g, " ") +
+            v.title.replace(/[\\r\\n]+/g, " ") + "\\n" + v.cleanUrl).join("\\n");
 
     let blob = new Blob([content], {type: "audio/x-mpegurl"});
     let a = document.createElement("a");
@@ -335,7 +490,7 @@ ${results.map(r => `
 <div class="item">
     <img src="${r.thumbnail}">
     <div>
-        <a href="${r.cleanUrl}" target="_blank">${r.title}</a>
+        <a href="${r.cleanUrl}" target="_blank">${escapeHTML(r.title)}</a>
 
         <button onclick="copyText('${r.cleanUrl}')">
             📋 Copy
@@ -344,6 +499,12 @@ ${results.map(r => `
         <button onclick="copyText('mpv --vid=no --volume=68 ${r.cleanUrl}')">
             🎧 mpv
         </button>
+        <div class="metadata">
+            ⏱ ${escapeHTML(r.duration || "Brak danych o długości")} ·
+            Kanał: ${r.authorUrl && r.author
+                ? `<a href="${escapeHTML(r.authorUrl)}" target="_blank" rel="noopener noreferrer">${escapeHTML(r.author)}</a>`
+                : escapeHTML(r.author || "Brak danych")}
+        </div>
     </div>
 </div>
 `).join("")}
@@ -357,7 +518,10 @@ ${results.map(r => `
 
         link.href = URL.createObjectURL(blob);
         link.download = "playlist_export.html";
+        document.body.appendChild(link);
         link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 60000);
     }
 
     btn.onclick = exportPlaylist;
