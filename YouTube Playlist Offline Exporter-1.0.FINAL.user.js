@@ -2,7 +2,7 @@
 // @name         YouTube Playlist Offline Exporter
 // @namespace    https://github.com/REMOLP/yt-offline-playlist-exporter
 // @supportURL   https://github.com/REMOLP/yt-offline-playlist-exporter/issues
-// @version      1.1.0
+// @version      1.1.1
 // @description  YouTube any playlist exporter with smart random and original UI. Keep the bloat away 😎
 // @author       REMOLP
 // @license      MIT
@@ -243,6 +243,7 @@ body {
     background: #111;
     color: #eee;
     padding: 20px;
+    counter-reset: playlist-position;
 }
 .top-panel {
     background: #1a1a1a;
@@ -267,6 +268,17 @@ textarea {
     border-radius: 12px;
     background: #1c1c1c;
     align-items: center;
+    counter-increment: playlist-position;
+}
+.item::after {
+    content: "#" counter(playlist-position);
+    margin-left: auto;
+    padding-left: 16px;
+    flex-shrink: 0;
+    color: #999;
+    font-size: 18px;
+    font-weight: bold;
+    font-variant-numeric: tabular-nums;
 }
 .metadata { color: #aaa; font-size: 14px; margin-top: 8px; }
 .metadata a { font-size: inherit; }
