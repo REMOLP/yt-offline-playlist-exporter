@@ -2,7 +2,7 @@
 // @name         YouTube Playlist Offline Exporter
 // @namespace    https://github.com/REMOLP/yt-offline-playlist-exporter
 // @supportURL   https://github.com/REMOLP/yt-offline-playlist-exporter/issues
-// @version      1.1.1
+// @version      1.2.0
 // @description  YouTube any playlist exporter with smart random and original UI. Keep the bloat away 😎
 // @author       REMOLP
 // @license      MIT
@@ -14,6 +14,8 @@
     "use strict";
 
     const MAX_DURATION_SECONDS = 0;
+    // Taken from @version above; the fallback is for running without a userscript manager.
+    const VERSION = typeof GM_info !== "undefined" ? GM_info.script.version : "1.2.0";
 
     const btn = document.createElement("button");
     btn.innerText = "⬇ Export Offline HTML";
@@ -212,7 +214,7 @@
                 thumbnail: `https://i.ytimg.com/vi/${chosen.id}/hqdefault.jpg`, ...metadata });
         }
         console.info("[YT Offline Exporter]", {
-            version: "1.2.0", dedicatedList: Boolean(list),
+            version: VERSION, dedicatedList: Boolean(list),
             classicRows: scope.querySelectorAll("ytd-playlist-video-renderer").length,
             modernRows: scope.querySelectorAll("yt-lockup-view-model, yt-lockup-view-model-v2").length,
             candidates: rows.size, exported: results.length, skipped,
@@ -220,6 +222,31 @@
             missingAuthor: results.filter(v => !v.author).length
         });
         return results;
+    }
+
+    function playlistTitle() {
+        const page = document.querySelector('ytd-browse[page-subtype="playlist"]:not([hidden])');
+        // YouTube has two header layouts; hidden leftovers have no client rects.
+        for (const selector of ["yt-page-header-renderer h1", "ytd-playlist-header-renderer #title",
+            "ytd-playlist-header-renderer h1", "ytd-playlist-header-renderer yt-dynamic-sizing-formatted-string"]) {
+            for (const node of page?.querySelectorAll(selector) || []) {
+                const text = node.textContent.replace(/\s+/g, " ").trim();
+                if (text && node.getClientRects().length) return text;
+            }
+        }
+        // Fallback: the tab title, without the notification counter and site name.
+        const tab = document.title.replace(/^\(\d+\+?\)\s*/, "").replace(/\s*-\s*YouTube$/, "").trim();
+        return tab && tab !== "YouTube" ? tab : "Offline Playlist Export";
+    }
+
+    function slugify(text) {
+        const slug = text.toLowerCase()
+            .replace(/ł/g, "l")
+            .normalize("NFKD").replace(/(\p{Script=Latin})\p{M}+/gu, "$1")
+            .normalize("NFC")
+            .replace(/[^\p{L}\p{N}]+/gu, "-")
+            .replace(/^-+|-+$/g, "");
+        return Array.from(slug).slice(0, 80).join("").replace(/-+$/, "") || "playlist";
     }
 
     async function exportPlaylist() {
@@ -231,12 +258,15 @@
             return;
         }
 
+        const title = playlistTitle();
+        const fileName = slugify(title);
+
         const htmlContent = `
 <!DOCTYPE html>
 <html lang="pl">
 <head>
 <meta charset="UTF-8">
-<title>Offline Playlist Export</title>
+<title>${escapeHTML(title)}</title>
 <style>
 body {
     font-family: sans-serif;
@@ -244,6 +274,18 @@ body {
     color: #eee;
     padding: 20px;
     counter-reset: playlist-position;
+}
+h1 {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+}
+.version {
+    margin-left: auto;
+    margin-right: -12px;
+    flex-shrink: 0;
+    color: #2fbf63;
+    font-size: 16px;
 }
 .top-panel {
     background: #1a1a1a;
@@ -329,11 +371,20 @@ input[type="checkbox"] {
     transform: scale(1.1);
     cursor: pointer;
 }
+
+.item.drawn-hidden {
+    height: 0;
+    overflow: hidden;
+    visibility: hidden;
+    padding-top: 0;
+    padding-bottom: 0;
+    margin: 0;
+}
 </style>
 </head>
 <body>
 
-<h1>🎶 Offline Playlist Export</h1>
+<h1>🎶 ${escapeHTML(title)} <span class="version">v${escapeHTML(VERSION)}</span></h1>
 <p>Saved: ${results.length} videos</p>
 
 <div class="top-panel">
@@ -369,6 +420,16 @@ Index range: <input id="range" type="text" placeholder="e.g. 1-50" style="width:
 
 <button onclick="exportMPVAll()">📦 All → mpv</button>
 <button onclick="exportM3U()">📦 Export .m3u</button>
+
+<br><br>
+
+<button onclick="copyOutput()">📋 Copy result</button>
+<button onclick="playOnYouTube()">▶ Play on YouTube</button>
+<button onclick="undoGenerate()">↩ Undo draw</button>
+<button id="hideDrawnBtn" onclick="toggleDrawn()" aria-pressed="false">🙈 Hide drawn</button>
+<button onclick="playOnYouTube(true)">🧘 Zen play</button>
+<button onclick="exportSelectedM3U()">💾 Selected → .m3u</button>
+<p id="qolStatus" role="status"></p>
 </div>
 
 <hr>
@@ -376,6 +437,8 @@ Index range: <input id="range" type="text" placeholder="e.g. 1-50" style="width:
 <script>
 const ALL = ${JSON.stringify(results).replace(/</g, "\\u003c")};
 let USED = new Set();
+let HISTORY = [];
+let hideDrawn = false;
 
 function toSec(t){
  if(!t) return 0;
@@ -420,6 +483,9 @@ let pool = applyAdvancedFilters(ALL).filter(v=>{
  document.getElementById("output").value =
    selected.map(v=>v.cleanUrl).join("\\n");
 
+ if(selected.length) HISTORY.push(selected.map(v=>v.cleanUrl));
+ refreshDrawn();
+
  document.getElementById("stats").innerText =
    "Remaining: " + (ALL.length - USED.size);
 }
@@ -436,6 +502,8 @@ function copyMusic(){
 
 function resetUsed(){
  USED.clear();
+ HISTORY = [];
+ refreshDrawn();
  document.getElementById("stats").innerText = "History reset";
 }
 
@@ -482,8 +550,7 @@ function exportMPVAll(){
     navigator.clipboard.writeText(cmd);
 }
 
-function exportM3U(){
-    let list = applyAdvancedFilters(ALL);
+function exportM3U(list = applyAdvancedFilters(ALL), suffix = ""){
 
     let content = "#EXTM3U\\n" +
         list.map(v=>"#EXTINF:" + (v.durationSeconds ?? -1) + "," +
@@ -493,8 +560,64 @@ function exportM3U(){
     let blob = new Blob([content], {type: "audio/x-mpegurl"});
     let a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "playlist.m3u";
+    a.download = "${fileName}" + suffix + ".m3u";
     a.click();
+}
+
+function say(message){
+    document.getElementById("qolStatus").innerText = message;
+}
+
+function outputLinks(){
+    return document.getElementById("output").value.split("\\n").map(l=>l.trim()).filter(Boolean);
+}
+
+function exportSelectedM3U(){
+    let list = outputLinks().map(url=>ALL.find(v=>v.cleanUrl === url)).filter(Boolean);
+    if(!list.length) return say("Nothing to export. Click Generate first.");
+    exportM3U(list, "-selected");
+    say("Exported to .m3u: " + list.length);
+}
+
+function copyOutput(){
+    let links = outputLinks();
+    if(!links.length) return say("Nothing to copy. Click Generate first.");
+    navigator.clipboard.writeText(links.join("\\n"))
+        .then(()=>say("Copied links: " + links.length))
+        .catch(()=>say("Copy failed. Select the text and press Ctrl+C."));
+}
+
+function playOnYouTube(zen){
+    let ids = outputLinks()
+        .map(l=>(l.match(/[?&]v=([\\w-]{11})/) || [])[1])
+        .filter(Boolean);
+    if(!ids.length) return say("Nothing to play. Click Generate first.");
+    window.open("https://www.youtube.com/watch_videos?video_ids=" + ids.slice(0,50).join(",") + (zen ? "#yt-zen" : ""), "_blank", "noopener");
+    say(ids.length > 50 ? "Opened the first 50 of " + ids.length : "Opened videos: " + ids.length);
+}
+
+function undoGenerate(){
+    let last = HISTORY.pop();
+    if(!last) return say("Nothing to undo.");
+    last.forEach(url=>USED.delete(url));
+    document.getElementById("output").value = (HISTORY[HISTORY.length-1] || []).join("\\n");
+    document.getElementById("stats").innerText = "Remaining: " + (ALL.length - USED.size);
+    refreshDrawn();
+    say("Returned to the pool: " + last.length);
+}
+
+function toggleDrawn(){
+    hideDrawn = !hideDrawn;
+    let button = document.getElementById("hideDrawnBtn");
+    button.innerText = hideDrawn ? "👁 Show drawn" : "🙈 Hide drawn";
+    button.setAttribute("aria-pressed", hideDrawn);
+    refreshDrawn();
+}
+
+function refreshDrawn(){
+    document.querySelectorAll(".item").forEach((item,i)=>{
+        item.classList.toggle("drawn-hidden", hideDrawn && USED.has(ALL[i].cleanUrl));
+    });
 }
 </script>
 
@@ -529,7 +652,7 @@ ${results.map(r => `
         const link = document.createElement("a");
 
         link.href = URL.createObjectURL(blob);
-        link.download = "playlist_export.html";
+        link.download = `${fileName}.html`;
         document.body.appendChild(link);
         link.click();
         link.remove();
@@ -538,4 +661,53 @@ ${results.map(r => `
 
     btn.onclick = exportPlaylist;
 
+})();
+
+// Zen mode: only the video, its title and the playlist.
+(function () {
+    "use strict";
+
+    const KEY = "yto-zen";
+    // YouTube may rewrite the address, so also check the URL the page was loaded with.
+    const loadedURL = performance.getEntriesByType("navigation")[0]?.name || "";
+    if (location.hash !== "#yt-zen" && !loadedURL.endsWith("#yt-zen") && !sessionStorage.getItem(KEY)) return;
+    sessionStorage.setItem(KEY, "1"); // this tab only, survives reloads
+
+    const style = document.createElement("style");
+    style.textContent = `
+        html.yto-zen #masthead-container,
+        html.yto-zen ytd-watch-flexy #secondary-inner > :not(#playlist),
+        html.yto-zen ytd-watch-flexy #below > :not(ytd-watch-metadata):not(#playlist),
+        html.yto-zen ytd-watch-metadata > :not(#above-the-fold),
+        html.yto-zen ytd-watch-metadata #above-the-fold > :not(#title),
+        html.yto-zen .ytp-ce-element { display: none !important; }
+        html.yto-zen #page-manager { margin-top: 0 !important; }
+    `;
+
+    const exit = document.createElement("button");
+    exit.type = "button";
+    exit.textContent = "Exit zen";
+    exit.style.cssText = "position:fixed;bottom:12px;left:12px;z-index:99999;padding:6px 10px;" +
+        "border:none;border-radius:8px;background:#222;color:#fff;opacity:.5;cursor:pointer";
+
+    function sync() {
+        const active = location.pathname === "/watch";
+        document.documentElement.classList.toggle("yto-zen", active);
+        exit.hidden = !active;
+        window.dispatchEvent(new Event("resize")); // lets the player recalculate its size
+    }
+
+    exit.onclick = () => {
+        sessionStorage.removeItem(KEY);
+        document.documentElement.classList.remove("yto-zen");
+        document.removeEventListener("yt-navigate-finish", sync);
+        style.remove();
+        exit.remove();
+        window.dispatchEvent(new Event("resize"));
+    };
+
+    document.head.appendChild(style);
+    document.body.appendChild(exit);
+    document.addEventListener("yt-navigate-finish", sync);
+    sync();
 })();
